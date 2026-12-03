@@ -245,3 +245,39 @@ func TestLoadNeverEchoesRazorpaySecrets(t *testing.T) {
 		t.Errorf("error = %v, want neither secret in the message", err)
 	}
 }
+
+func TestLoadReadsTwilioSettings(t *testing.T) {
+	t.Setenv("PAYMENT_HOURLY_RATE", "5000")
+	t.Setenv("TWILIO_ACCOUNT_SID", "AC11111111111111111111111111111111")
+	t.Setenv("TWILIO_AUTH_TOKEN", "twilio_auth_token_config")
+	t.Setenv("TWILIO_FROM_NUMBER", "+15005550006")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.TwilioAccountSID != "AC11111111111111111111111111111111" {
+		t.Errorf("account sid = %q, want the configured value", cfg.TwilioAccountSID)
+	}
+	if cfg.TwilioAuthToken != "twilio_auth_token_config" {
+		t.Errorf("auth token = %q, want the configured value", cfg.TwilioAuthToken)
+	}
+	if cfg.TwilioFromNumber != "+15005550006" {
+		t.Errorf("from number = %q, want the configured value", cfg.TwilioFromNumber)
+	}
+}
+
+func TestLoadWithoutTwilioSettingsStartsLogOnly(t *testing.T) {
+	t.Setenv("PAYMENT_HOURLY_RATE", "5000")
+	t.Setenv("TWILIO_ACCOUNT_SID", "")
+	t.Setenv("TWILIO_AUTH_TOKEN", "")
+	t.Setenv("TWILIO_FROM_NUMBER", "")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("load without twilio settings: %v", err)
+	}
+	if cfg.TwilioAccountSID != "" || cfg.TwilioAuthToken != "" || cfg.TwilioFromNumber != "" {
+		t.Errorf("twilio settings = %q/%q/%q, want all empty", cfg.TwilioAccountSID, cfg.TwilioAuthToken, cfg.TwilioFromNumber)
+	}
+}

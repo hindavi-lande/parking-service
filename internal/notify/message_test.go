@@ -48,6 +48,23 @@ func TestCheckInMessageTruncatesLongLotName(t *testing.T) {
 	}
 }
 
+func TestCheckInMessageFillsOneSegmentWhenTruncating(t *testing.T) {
+	lotName := strings.Repeat("Long Lot Name ", 50)
+	start := time.Date(2024, time.May, 1, 10, 15, 0, 0, time.UTC)
+
+	got := notify.CheckInMessage(lotName, "KA 01 AB 1234", start)
+
+	if length := utf8.RuneCountInString(got); length != notify.MaxMessageLength {
+		t.Errorf("message length = %d, want exactly %d", length, notify.MaxMessageLength)
+	}
+	if !strings.Contains(got, ". Plate KA 01 AB 1234.") {
+		t.Errorf("message = %q, want the plate kept verbatim", got)
+	}
+	if !strings.HasSuffix(got, "Start 2024-05-01T10:15:00Z.") {
+		t.Errorf("message = %q, want the start time at the end", got)
+	}
+}
+
 func TestLogNotifierLogsAndReturnsNil(t *testing.T) {
 	var buffer bytes.Buffer
 	notifier := notify.NewLogNotifier(slog.New(slog.NewTextHandler(&buffer, nil)))

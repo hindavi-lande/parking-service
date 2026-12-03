@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	api "github.com/twilio/twilio-go/rest/api/v2010"
 
@@ -22,6 +23,18 @@ type fakeTwilioSender struct {
 func (f *fakeTwilioSender) CreateMessageWithContext(_ context.Context, params *api.CreateMessageParams) error {
 	f.params = params
 	return f.err
+}
+
+// blockingTwilioSender waits for the supplied context so the notifier's
+// deadline handling can be asserted without a network call.
+type blockingTwilioSender struct {
+	calls int
+}
+
+func (b *blockingTwilioSender) CreateMessageWithContext(ctx context.Context, _ *api.CreateMessageParams) error {
+	b.calls++
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func fullSettings() notify.TwilioSettings {
@@ -62,6 +75,10 @@ func TestFromSettingsFallsBackToLogNotifier(t *testing.T) {
 		{
 			name:     "nothing set",
 			settings: notify.TwilioSettings{},
+		},
+		{
+			name:     "blank values",
+			settings: notify.TwilioSettings{AccountSID: " ", AuthToken: "\t", FromNumber: "  "},
 		},
 	}
 
@@ -110,6 +127,38 @@ func TestTwilioNotifierReturnsProviderError(t *testing.T) {
 	}
 	if err != providerErr {
 		t.Errorf("error = %v, want the provider error unchanged", err)
+	}
+}
+
+func TestTwilioNotifierHonoursContextDeadline(t *testing.T) {
+	sender := &blockingTwilioSender{}
+	notifier := notify.NewTwilioNotifier(sender, "+15005550006", nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+
+	err := notifier.Send(ctx, notify.Message{To: "+14155550123", Body: "Checked in."})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want context.DeadlineExceeded", err)
+	}
+	if sender.calls != 1 {
+		t.Errorf("send calls = %d, want exactly one attempt", sender.calls)
+	}
+}
+
+func TestTwilioNotifierSkipsSendWhenContextIsAlreadyDone(t *testing.T) {
+	sender := &fakeTwilioSender{}
+	notifier := notify.NewTwilioNotifier(sender, "+15005550006", nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := notifier.Send(ctx, notify.Message{To: "+14155550123", Body: "Checked in."})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if sender.params != nil {
+		t.Error("the provider was called for an already-canceled context")
 	}
 }
 

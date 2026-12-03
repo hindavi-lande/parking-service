@@ -569,6 +569,39 @@ func TestCheckInRejectsInvalidPhone(t *testing.T) {
 	}
 }
 
+func TestCheckInRejectsTooShortPhone(t *testing.T) {
+	notifier := &recordingNotifier{}
+	server := newTestServerWithNotifier(t, notifier)
+	lot := createLot(t, server, 1)
+
+	resp, payload := request(t, server, http.MethodPost, "/api/v1/lots/"+lot.ID+"/check-ins", map[string]any{
+		"plate": "KA 01 AB 1234",
+		"phone": "+1234567",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400, body = %s", resp.StatusCode, payload)
+	}
+	body := decode[problemBody](t, payload)
+	if body.Code != "VALIDATION_FAILED" {
+		t.Errorf("code = %q, want VALIDATION_FAILED", body.Code)
+	}
+	if !strings.Contains(body.Detail, "phone") {
+		t.Errorf("detail = %q, want it to name phone", body.Detail)
+	}
+	if len(notifier.messages) != 0 {
+		t.Fatalf("messages = %+v, want none", notifier.messages)
+	}
+
+	// The lot holds one vehicle, so a successful check-in proves the rejected
+	// request created no session.
+	resp, payload = request(t, server, http.MethodPost, "/api/v1/lots/"+lot.ID+"/check-ins", map[string]any{
+		"plate": "KA 02 CD 5678",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("check-in after the rejected phone = %d, body = %s", resp.StatusCode, payload)
+	}
+}
+
 func TestCheckoutReturnsPendingPayment(t *testing.T) {
 	server := newTestServer(t)
 	lot, session := checkoutAndPay(t, server, 1)

@@ -38,7 +38,11 @@ func NewLogNotifier(logger *slog.Logger) *LogNotifier {
 
 // Send logs the recipient and the body and returns nil. It never performs I/O.
 func (n *LogNotifier) Send(_ context.Context, msg Message) error {
-	n.logger.Info("confirmation message not sent: no SMS provider configured",
+	logger := n.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Info("confirmation message not sent: no SMS provider configured",
 		"to", msg.To,
 		"body", msg.Body,
 	)

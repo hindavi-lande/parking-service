@@ -373,6 +373,9 @@ func TestCheckInRejectsInvalidPhoneBeforeCreatingSession(t *testing.T) {
 	}{
 		{name: "national format", phone: "0415 555 0123"},
 		{name: "zero after plus", phone: "+0123456789"},
+		{name: "no plus", phone: "14155550123"},
+		{name: "too short", phone: "+1234567"},
+		{name: "too long", phone: "+1234567890123456"},
 		{name: "not a number", phone: "abc"},
 	}
 
@@ -441,5 +444,69 @@ func TestCheckInSurvivesNotifierFailure(t *testing.T) {
 	}
 	if !strings.Contains(logged, "twilio rejected the message") {
 		t.Errorf("log = %q, want the notifier error", logged)
+	}
+}
+
+func TestCheckInAcceptsShortestE164Number(t *testing.T) {
+	notifier := &recordingNotifier{}
+	sessions, _, lot := newServicesWithNotifier(t, notifier)
+
+	if _, err := sessions.CheckIn(context.Background(), lot.ID, service.CheckInInput{
+		Plate: "KA 01 AB 1234",
+		Phone: "+12345678",
+	}); err != nil {
+		t.Fatalf("check in: %v", err)
+	}
+
+	if len(notifier.messages) != 1 {
+		t.Fatalf("messages = %d, want exactly one", len(notifier.messages))
+	}
+	if notifier.messages[0].To != "+12345678" {
+		t.Errorf("to = %q, want the eight-digit number", notifier.messages[0].To)
+	}
+}
+
+// timingOutNotifier blocks until the send context expires, so the service's
+// timeout path is exercised without a real provider.
+type timingOutNotifier struct {
+	calls int
+}
+
+func (n *timingOutNotifier) Send(ctx context.Context, _ notify.Message) error {
+	n.calls++
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestCheckInSurvivesNotifierTimeout(t *testing.T) {
+	notifier := &timingOutNotifier{}
+	sessions, logs, lot := newServicesWithNotifier(t, notifier)
+	ctx := context.Background()
+
+	session, err := sessions.CheckIn(ctx, lot.ID, service.CheckInInput{
+		Plate: "KA 01 AB 1234",
+		Phone: "+14155550123",
+	})
+	if err != nil {
+		t.Fatalf("check in: %v", err)
+	}
+	if notifier.calls != 1 {
+		t.Fatalf("send calls = %d, want exactly one", notifier.calls)
+	}
+
+	stored, err := sessions.Get(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if stored.Status != domain.SessionActive {
+		t.Errorf("status = %q, want %q", stored.Status, domain.SessionActive)
+	}
+
+	logged := logs.String()
+	if !strings.Contains(logged, session.ID) {
+		t.Errorf("log = %q, want the session id", logged)
+	}
+	if !strings.Contains(logged, "deadline exceeded") {
+		t.Errorf("log = %q, want the timeout error", logged)
 	}
 }

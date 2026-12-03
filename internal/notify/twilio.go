@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/twilio/twilio-go"
 	api "github.com/twilio/twilio-go/rest/api/v2010"
@@ -41,7 +43,7 @@ func FromSettings(settings TwilioSettings, logger *slog.Logger) Notifier {
 		Password: strings.TrimSpace(settings.AuthToken),
 	})
 
-	return NewTwilioNotifier(apiSender{rest: restClient}, strings.TrimSpace(settings.FromNumber), logger)
+	return NewTwilioNotifier(&apiSender{rest: restClient}, strings.TrimSpace(settings.FromNumber), logger)
 }
 
 // twilioSender is the narrow slice of the official twilio-go api client the
@@ -52,30 +54,49 @@ type twilioSender interface {
 	CreateMessageWithContext(ctx context.Context, params *api.CreateMessageParams) error
 }
 
+// twilioRequestTimeout is the SDK's default HTTP timeout, used when a send has
+// no deadline of its own.
+const twilioRequestTimeout = 10 * time.Second
+
 // apiSender binds the generated api client to the twilioSender seam. A nil
 // error already means Twilio accepted the message, so the response body is not
-// inspected.
+// inspected. The mutex serialises sends because the timeout is set on the
+// shared SDK client for the duration of one call.
 type apiSender struct {
 	rest *twilio.RestClient
+	mu   sync.Mutex
 }
 
-func (s apiSender) CreateMessageWithContext(ctx context.Context, params *api.CreateMessageParams) error {
+// CreateMessageWithContext makes one synchronous SDK call bounded by ctx. The
+// twilio-go version in use has no context-aware CreateMessage, so the deadline
+// is applied to the SDK's HTTP client instead. Keeping the call synchronous
+// avoids leaving a goroutine behind when the deadline expires.
+func (s *apiSender) CreateMessageWithContext(ctx context.Context, params *api.CreateMessageParams) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	done := make(chan error, 1)
-	go func() {
-		_, err := s.rest.Api.CreateMessage(params)
-		done <- err
-	}()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	select {
-	case err := <-done:
+	if err := ctx.Err(); err != nil {
 		return err
-	case <-ctx.Done():
+	}
+
+	timeout := twilioRequestTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = time.Until(deadline)
+		if timeout <= 0 {
+			return context.DeadlineExceeded
+		}
+	}
+	s.rest.SetTimeout(timeout)
+
+	_, err := s.rest.Api.CreateMessage(params)
+	if err != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
+	return err
 }
 
 // TwilioNotifier sends the confirmation through the Twilio REST API.
@@ -97,6 +118,10 @@ func NewTwilioNotifier(client twilioSender, from string, logger *slog.Logger) *T
 // Send makes exactly one attempt, bounded by ctx, and returns the provider or
 // transport error unchanged so the caller can log it against the session.
 func (n *TwilioNotifier) Send(ctx context.Context, msg Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	params := &api.CreateMessageParams{}
 	params.SetTo(msg.To)
 	params.SetFrom(n.from)
