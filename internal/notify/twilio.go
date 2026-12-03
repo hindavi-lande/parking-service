@@ -60,14 +60,25 @@ type apiSender struct {
 }
 
 func (s apiSender) CreateMessageWithContext(ctx context.Context, params *api.CreateMessageParams) error {
+	return runWithContext(ctx, func() error {
+		_, err := s.rest.Api.CreateMessage(params)
+		return err
+	})
+}
+
+// runWithContext runs send on its own goroutine and bounds it by ctx. The
+// goroutine may outlive the call when the provider hangs, but its buffered
+// result channel keeps it from blocking once it finally returns. The context
+// error is returned unchanged so the caller can log the timeout against the
+// session.
+func runWithContext(ctx context.Context, send func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.rest.Api.CreateMessage(params)
-		done <- err
+		done <- send()
 	}()
 
 	select {

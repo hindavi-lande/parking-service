@@ -273,6 +273,7 @@ internal/service/        business rules
 internal/payment/        provider interface and the no-account fake implementation
 internal/payments/       provider selection, plus the Stripe client in internal/payments/stripe
                          and the Razorpay client in internal/payments/razorpay
+internal/notify/         Notifier interface, log-only notifier and Twilio SMS client
 internal/httpapi/        chi router, handlers, DTOs, problem+json errors, middleware
 docs/                    architecture notes
 ```

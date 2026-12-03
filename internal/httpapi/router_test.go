@@ -524,6 +524,41 @@ func TestCheckInWithPhoneSendsConfirmation(t *testing.T) {
 	}
 }
 
+func TestCheckInWithFailingNotifierStillCreatesSession(t *testing.T) {
+	notifier := &recordingNotifier{err: errors.New("twilio timed out")}
+	server := newTestServerWithNotifier(t, notifier)
+	lot := createLot(t, server, 1)
+
+	resp, payload := request(t, server, http.MethodPost, "/api/v1/lots/"+lot.ID+"/check-ins", map[string]any{
+		"plate": "KA 01 AB 1234",
+		"phone": "+14155550123",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("check-in status = %d, want 201, body = %s", resp.StatusCode, payload)
+	}
+
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &body); err != nil {
+		t.Fatalf("decode response %q: %v", payload, err)
+	}
+	if _, ok := body["phone"]; ok {
+		t.Errorf("response %s exposes the phone number", payload)
+	}
+
+	session := decode[sessionBody](t, payload)
+	if len(notifier.messages) != 1 {
+		t.Fatalf("messages = %d, want exactly one attempt", len(notifier.messages))
+	}
+
+	resp, payload = request(t, server, http.MethodGet, "/api/v1/sessions/"+session.ID, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get session status = %d, body = %s", resp.StatusCode, payload)
+	}
+	if stored := decode[sessionBody](t, payload); stored.Status != "ACTIVE" {
+		t.Errorf("status = %q, want ACTIVE", stored.Status)
+	}
+}
+
 func TestCheckInWithoutPhoneSendsNothing(t *testing.T) {
 	notifier := &recordingNotifier{}
 	server := newTestServerWithNotifier(t, notifier)
@@ -566,6 +601,40 @@ func TestCheckInRejectsInvalidPhone(t *testing.T) {
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("check-in after the rejected phone = %d, body = %s", resp.StatusCode, payload)
+	}
+}
+
+func TestCheckInRejectsShortPhone(t *testing.T) {
+	notifier := &recordingNotifier{}
+	server := newTestServerWithNotifier(t, notifier)
+	lot := createLot(t, server, 1)
+
+	resp, payload := request(t, server, http.MethodPost, "/api/v1/lots/"+lot.ID+"/check-ins", map[string]any{
+		"plate": "KA 01 AB 1234",
+		"phone": "+1234567",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400, body = %s", resp.StatusCode, payload)
+	}
+	if got := decode[problemBody](t, payload).Code; got != "VALIDATION_FAILED" {
+		t.Errorf("code = %q, want VALIDATION_FAILED", got)
+	}
+	if len(notifier.messages) != 0 {
+		t.Fatalf("messages = %+v, want none", notifier.messages)
+	}
+
+	// +12345678 is the shortest accepted E.164 number, and the lot's single
+	// space is still free, so this also proves the rejected request created no
+	// session.
+	resp, payload = request(t, server, http.MethodPost, "/api/v1/lots/"+lot.ID+"/check-ins", map[string]any{
+		"plate": "KA 02 CD 5678",
+		"phone": "+12345678",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("check-in with the shortest number = %d, body = %s", resp.StatusCode, payload)
+	}
+	if len(notifier.messages) != 1 {
+		t.Errorf("messages = %d, want exactly one", len(notifier.messages))
 	}
 }
 

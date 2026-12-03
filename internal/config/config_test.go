@@ -245,3 +245,90 @@ func TestLoadNeverEchoesRazorpaySecrets(t *testing.T) {
 		t.Errorf("error = %v, want neither secret in the message", err)
 	}
 }
+
+func TestLoadReadsTwilioSettings(t *testing.T) {
+	t.Setenv("PAYMENT_HOURLY_RATE", "5000")
+	t.Setenv("TWILIO_ACCOUNT_SID", "AC00000000000000000000000000000000")
+	t.Setenv("TWILIO_AUTH_TOKEN", "test-auth-token")
+	t.Setenv("TWILIO_FROM_NUMBER", "+15005550006")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.TwilioAccountSID != "AC00000000000000000000000000000000" {
+		t.Errorf("account sid = %q, want the configured value", cfg.TwilioAccountSID)
+	}
+	if cfg.TwilioAuthToken != "test-auth-token" {
+		t.Errorf("auth token = %q, want the configured value", cfg.TwilioAuthToken)
+	}
+	if cfg.TwilioFromNumber != "+15005550006" {
+		t.Errorf("from number = %q, want the configured value", cfg.TwilioFromNumber)
+	}
+}
+
+func TestLoadTwilioSettingsDefaultToEmpty(t *testing.T) {
+	t.Setenv("PAYMENT_HOURLY_RATE", "5000")
+	t.Setenv("TWILIO_ACCOUNT_SID", "")
+	t.Setenv("TWILIO_AUTH_TOKEN", "")
+	t.Setenv("TWILIO_FROM_NUMBER", "")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.TwilioAccountSID != "" || cfg.TwilioAuthToken != "" || cfg.TwilioFromNumber != "" {
+		t.Errorf("twilio settings = %q/%q/%q, want all empty",
+			cfg.TwilioAccountSID, cfg.TwilioAuthToken, cfg.TwilioFromNumber)
+	}
+}
+
+// TestLoadAcceptsMissingTwilioSettings proves the Twilio settings are optional:
+// the log-only notifier is valid, so a partial or empty configuration still
+// starts the service.
+func TestLoadAcceptsMissingTwilioSettings(t *testing.T) {
+	cases := []struct {
+		name  string
+		sid   string
+		token string
+		from  string
+	}{
+		{name: "nothing set"},
+		{name: "account sid missing", token: "test-auth-token", from: "+15005550006"},
+		{name: "auth token missing", sid: "AC00000000000000000000000000000000", from: "+15005550006"},
+		{name: "from number missing", sid: "AC00000000000000000000000000000000", token: "test-auth-token"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PAYMENT_HOURLY_RATE", "5000")
+			t.Setenv("TWILIO_ACCOUNT_SID", tc.sid)
+			t.Setenv("TWILIO_AUTH_TOKEN", tc.token)
+			t.Setenv("TWILIO_FROM_NUMBER", tc.from)
+
+			if _, err := config.Load(); err != nil {
+				t.Fatalf("load without complete twilio settings: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadNeverEchoesTwilioAuthToken(t *testing.T) {
+	const authToken = "test-auth-token-never-echo"
+
+	t.Setenv("PAYMENT_HOURLY_RATE", "not-a-number")
+	t.Setenv("TWILIO_ACCOUNT_SID", "AC00000000000000000000000000000000")
+	t.Setenv("TWILIO_AUTH_TOKEN", authToken)
+	t.Setenv("TWILIO_FROM_NUMBER", "+15005550006")
+
+	_, err := config.Load()
+	if err == nil {
+		t.Fatal("expected a configuration error for the invalid hourly rate")
+	}
+	if !strings.Contains(err.Error(), "PAYMENT_HOURLY_RATE") {
+		t.Errorf("error = %v, want it to name PAYMENT_HOURLY_RATE", err)
+	}
+	if strings.Contains(err.Error(), authToken) {
+		t.Errorf("error = %v, want it to omit the auth token", err)
+	}
+}

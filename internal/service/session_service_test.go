@@ -373,6 +373,7 @@ func TestCheckInRejectsInvalidPhoneBeforeCreatingSession(t *testing.T) {
 	}{
 		{name: "national format", phone: "0415 555 0123"},
 		{name: "zero after plus", phone: "+0123456789"},
+		{name: "too few digits", phone: "+1234567"},
 		{name: "not a number", phone: "abc"},
 	}
 
@@ -408,6 +409,25 @@ func TestCheckInRejectsInvalidPhoneBeforeCreatingSession(t *testing.T) {
 				t.Errorf("status = %q, want %q", session.Status, domain.SessionActive)
 			}
 		})
+	}
+}
+
+func TestCheckInAcceptsShortestE164Number(t *testing.T) {
+	notifier := &recordingNotifier{}
+	sessions, _, lot := newServicesWithNotifier(t, notifier)
+
+	if _, err := sessions.CheckIn(context.Background(), lot.ID, service.CheckInInput{
+		Plate: "KA 01 AB 1234",
+		Phone: "+12345678",
+	}); err != nil {
+		t.Fatalf("check in with the shortest E.164 number: %v", err)
+	}
+
+	if len(notifier.messages) != 1 {
+		t.Fatalf("messages = %d, want exactly one", len(notifier.messages))
+	}
+	if notifier.messages[0].To != "+12345678" {
+		t.Errorf("to = %q, want %q", notifier.messages[0].To, "+12345678")
 	}
 }
 

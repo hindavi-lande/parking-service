@@ -226,7 +226,7 @@ func normalizePlate(raw string) (string, error) {
 
 // e164Pattern matches a full E.164 number: a leading plus, a non-zero first
 // digit and 8 to 15 digits in total.
-var e164Pattern = regexp.MustCompile(`^\+[1-9][0-9]{1,14}$`)
+var e164Pattern = regexp.MustCompile(`^\+[1-9][0-9]{7,14}$`)
 
 // normalizePhone trims the optional phone number. An empty value means the
 // caller wants no message; anything else must already be E.164, because

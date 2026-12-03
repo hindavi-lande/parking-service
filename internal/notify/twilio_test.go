@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	api "github.com/twilio/twilio-go/rest/api/v2010"
 
@@ -110,6 +111,37 @@ func TestTwilioNotifierReturnsProviderError(t *testing.T) {
 	}
 	if err != providerErr {
 		t.Errorf("error = %v, want the provider error unchanged", err)
+	}
+}
+
+// blockingTwilioSender blocks until its context is done and counts attempts, so
+// the notifier's timeout path is exercised without a network call.
+type blockingTwilioSender struct {
+	attempts int
+}
+
+func (b *blockingTwilioSender) CreateMessageWithContext(ctx context.Context, _ *api.CreateMessageParams) error {
+	b.attempts++
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestTwilioNotifierPropagatesContextDeadlineAndAttemptsOnce(t *testing.T) {
+	sender := &blockingTwilioSender{}
+	notifier := notify.NewTwilioNotifier(sender, "+15005550006", nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	err := notifier.Send(ctx, notify.Message{To: "+14155550123", Body: "Checked in."})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want context.DeadlineExceeded", err)
+	}
+	if err != context.DeadlineExceeded {
+		t.Errorf("error = %v, want the context error unchanged", err)
+	}
+	if sender.attempts != 1 {
+		t.Errorf("attempts = %d, want exactly one", sender.attempts)
 	}
 }
 
