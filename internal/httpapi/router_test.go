@@ -932,3 +932,77 @@ func TestCheckoutProviderFailureReturnsBadGateway(t *testing.T) {
 		t.Errorf("payment status = %q, want %q", pending.Status, domain.PaymentPending)
 	}
 }
+
+// TestCheckoutRejectsBackwardSessionTimes seeds an active session whose start
+// is after the service clock, so checkout computes an end before the start. It
+// asserts the 400 problem response, that the session stays ACTIVE and that no
+// payment is created.
+func TestCheckoutRejectsBackwardSessionTimes(t *testing.T) {
+	ctx := context.Background()
+	lots := memory.NewLotStore()
+	sessions := memory.NewSessionStore()
+	paymentStore := memory.NewPaymentStore()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	now := time.Date(2026, time.November, 17, 8, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	provider, err := payments.FromSettings(payments.Settings{Name: payment.FakeProviderName})
+	if err != nil {
+		t.Fatalf("build payment provider: %v", err)
+	}
+	paymentService := service.NewPaymentService(paymentStore, lots, provider, testHourlyRate, clock)
+	server := httptest.NewServer(httpapi.NewRouter(
+		service.NewLotService(lots, clock),
+		service.NewSessionService(lots, sessions, paymentService, clock, nil, logger),
+		paymentService,
+		logger,
+	))
+	t.Cleanup(server.Close)
+
+	start := time.Date(2026, time.November, 17, 9, 0, 0, 0, time.UTC)
+	lot := domain.Lot{
+		ID:        "lot_seeded",
+		Name:      "Central Plaza",
+		Address:   "MG Road",
+		Capacity:  1,
+		CreatedAt: start,
+	}
+	if err := lots.Create(ctx, lot); err != nil {
+		t.Fatalf("seed lot: %v", err)
+	}
+	session := domain.Session{
+		ID:          "ses_backward",
+		LotID:       lot.ID,
+		Plate:       "KA 01 AB 1234",
+		Kind:        domain.KindStandard,
+		Status:      domain.SessionActive,
+		CheckedInAt: start,
+	}
+	if err := sessions.Create(ctx, session); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	resp, payload := request(t, server, http.MethodPost, "/api/v1/sessions/"+session.ID+"/checkout", nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("checkout status = %d, want 400, body = %s", resp.StatusCode, payload)
+	}
+	body := decode[problemBody](t, payload)
+	if body.Code != "VALIDATION_FAILED" || body.Status != http.StatusBadRequest {
+		t.Errorf("problem = %+v, want 400 VALIDATION_FAILED", body)
+	}
+	if !strings.Contains(body.Detail, "checkedOutAt") {
+		t.Errorf("detail = %q, want it to name checkedOutAt", body.Detail)
+	}
+
+	resp, payload = request(t, server, http.MethodGet, "/api/v1/sessions/"+session.ID, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get session status = %d, body = %s", resp.StatusCode, payload)
+	}
+	stored := decode[sessionBody](t, payload)
+	if stored.Status != "ACTIVE" || stored.CheckedOutAt != nil {
+		t.Errorf("session = %+v, want an ACTIVE session with no check-out time", stored)
+	}
+	if _, err := paymentStore.GetBySession(ctx, session.ID); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("payment lookup error = %v, want ErrNotFound", err)
+	}
+}

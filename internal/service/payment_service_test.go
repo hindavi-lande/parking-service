@@ -137,6 +137,79 @@ func TestFeeAmountRoundsToStartedHoursWithMinimum(t *testing.T) {
 	}
 }
 
+func TestFeeAmountRejectsInvalidSessionTimes(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*domain.Session)
+		field  string
+	}{
+		{
+			name: "end before start",
+			mutate: func(session *domain.Session) {
+				end := paymentClock.Add(-time.Minute)
+				session.CheckedOutAt = &end
+			},
+			field: "checkedOutAt",
+		},
+		{
+			name: "zero end",
+			mutate: func(session *domain.Session) {
+				end := time.Time{}
+				session.CheckedOutAt = &end
+			},
+			field: "checkedOutAt",
+		},
+		{
+			name: "zero start",
+			mutate: func(session *domain.Session) {
+				session.CheckedInAt = time.Time{}
+			},
+			field: "checkedInAt",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := finishedSession("ses_invalid_fee", "lot_fee", time.Hour)
+			tc.mutate(&session)
+
+			_, err := service.FeeAmount(session, 5000)
+			var validation *domain.ValidationError
+			if !errors.As(err, &validation) {
+				t.Fatalf("error = %v, want a ValidationError", err)
+			}
+			if validation.Field != tc.field {
+				t.Errorf("field = %q, want %q", validation.Field, tc.field)
+			}
+		})
+	}
+}
+
+func TestCreateForCheckoutRejectsBackwardInterval(t *testing.T) {
+	provider := &recordingProvider{}
+	svc, payments, lots := newPaymentService(t, provider, 5000)
+	lot := seededLot(t, lots, nil)
+	session := finishedSession("ses_backward", lot.ID, time.Hour)
+	end := paymentClock.Add(-time.Minute)
+	session.CheckedOutAt = &end
+	ctx := context.Background()
+
+	_, err := svc.CreateForCheckout(ctx, session)
+	var validation *domain.ValidationError
+	if !errors.As(err, &validation) {
+		t.Fatalf("error = %v, want a ValidationError", err)
+	}
+	if validation.Field != "checkedOutAt" {
+		t.Errorf("field = %q, want checkedOutAt", validation.Field)
+	}
+	if _, err := payments.GetBySession(ctx, session.ID); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("payment lookup error = %v, want ErrNotFound", err)
+	}
+	if len(provider.createCalls) != 0 {
+		t.Errorf("provider calls = %d, want none", len(provider.createCalls))
+	}
+}
+
 func TestCreateForCheckoutUsesLotRateOrDefault(t *testing.T) {
 	cases := []struct {
 		name string

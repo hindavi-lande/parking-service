@@ -121,6 +121,9 @@ func (s *SessionService) createActiveSession(ctx context.Context, lot domain.Lot
 		Status:      domain.SessionActive,
 		CheckedInAt: s.now().UTC(),
 	}
+	if err := session.ValidateTimes(); err != nil {
+		return domain.Session{}, err
+	}
 	if err := s.sessions.Create(ctx, session); err != nil {
 		return domain.Session{}, fmt.Errorf("create session: %w", err)
 	}
@@ -160,7 +163,10 @@ func (s *SessionService) Get(ctx context.Context, id string) (domain.Session, er
 // payment the first checkout made, so a retried request can neither extend a
 // stay nor charge again. The session is written before the payment is opened, so
 // a pricing or provider failure leaves the vehicle checked out with a PENDING
-// payment instead of putting it back in the lot.
+// payment instead of putting it back in the lot. The session's time window is
+// validated before it is updated or priced: a check-out before the check-in is
+// rejected with a ValidationError, leaving the session ACTIVE and creating no
+// payment.
 func (s *SessionService) Checkout(ctx context.Context, id string) (domain.Session, domain.Payment, error) {
 	if s.payments == nil {
 		return domain.Session{}, domain.Payment{}, errors.New("checkout: no payment service configured")
@@ -174,6 +180,9 @@ func (s *SessionService) Checkout(ctx context.Context, id string) (domain.Sessio
 	// service only opens a new one when the session has none yet, so a repeat
 	// call can never charge twice.
 	if session.Status == domain.SessionCheckedOut {
+		if err := session.ValidateTimes(); err != nil {
+			return domain.Session{}, domain.Payment{}, fmt.Errorf("validate session %q times: %w", id, err)
+		}
 		stored, err := s.payments.CreateForCheckout(ctx, session)
 		if err != nil {
 			return domain.Session{}, domain.Payment{}, err
@@ -185,6 +194,9 @@ func (s *SessionService) Checkout(ctx context.Context, id string) (domain.Sessio
 	}
 
 	checkedOutAt := s.now().UTC()
+	if err := domain.ValidateSessionTimes(session.CheckedInAt, &checkedOutAt); err != nil {
+		return domain.Session{}, domain.Payment{}, fmt.Errorf("validate session %q times: %w", id, err)
+	}
 	session.Status = domain.SessionCheckedOut
 	session.CheckedOutAt = &checkedOutAt
 

@@ -64,6 +64,176 @@ func newServices(t *testing.T) (*service.LotService, *service.SessionService, do
 	return lotService, sessionService, lot
 }
 
+// newSessionServiceWithClock wires the session and payment services around a
+// clock the test owns, so a test can move time between check-in and checkout.
+func newSessionServiceWithClock(t *testing.T, clock func() time.Time, provider payment.Provider) (*service.SessionService, *memory.SessionStore, *memory.PaymentStore, domain.Lot) {
+	t.Helper()
+
+	lots := memory.NewLotStore()
+	sessions := memory.NewSessionStore()
+	paymentStore := memory.NewPaymentStore()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	paymentService := service.NewPaymentService(paymentStore, lots, provider, defaultTestHourlyRate, clock)
+	sessionService := service.NewSessionService(lots, sessions, paymentService, clock, nil, logger)
+
+	lot, err := service.NewLotService(lots, clock).Create(context.Background(), service.CreateLotInput{
+		Name:     "Central Plaza",
+		Address:  "MG Road",
+		Capacity: 1,
+	})
+	if err != nil {
+		t.Fatalf("create lot: %v", err)
+	}
+	return sessionService, sessions, paymentStore, lot
+}
+
+func TestValidateSessionTimes(t *testing.T) {
+	start := time.Date(2026, time.November, 17, 9, 0, 0, 0, time.UTC)
+	equal := start
+	later := start.Add(time.Hour)
+	earlier := start.Add(-time.Minute)
+	zero := time.Time{}
+
+	cases := []struct {
+		name  string
+		start time.Time
+		end   *time.Time
+		field string
+	}{
+		{name: "zero-length stay is valid", start: start, end: &equal},
+		{name: "positive stay is valid", start: start, end: &later},
+		{name: "active session without an end is valid", start: start},
+		{name: "end before start is rejected", start: start, end: &earlier, field: "checkedOutAt"},
+		{name: "zero end is rejected", start: start, end: &zero, field: "checkedOutAt"},
+		{name: "zero start is rejected", start: time.Time{}, end: &later, field: "checkedInAt"},
+		{name: "zero start without an end is rejected", start: time.Time{}, field: "checkedInAt"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := domain.ValidateSessionTimes(tc.start, tc.end)
+			if tc.field == "" {
+				if err != nil {
+					t.Fatalf("validate session times: %v", err)
+				}
+				return
+			}
+
+			var validation *domain.ValidationError
+			if !errors.As(err, &validation) {
+				t.Fatalf("error = %v, want a ValidationError", err)
+			}
+			if validation.Field != tc.field {
+				t.Errorf("field = %q, want %q", validation.Field, tc.field)
+			}
+		})
+	}
+}
+
+func TestCheckInRejectsZeroStartTime(t *testing.T) {
+	now := time.Time{}
+	clock := func() time.Time { return now }
+	sessions, _, _, lot := newSessionServiceWithClock(t, clock, &recordingProvider{})
+
+	_, err := sessions.CheckIn(context.Background(), lot.ID, service.CheckInInput{Plate: "KA 01 AB 1234"})
+	var validation *domain.ValidationError
+	if !errors.As(err, &validation) {
+		t.Fatalf("error = %v, want a ValidationError", err)
+	}
+	if validation.Field != "checkedInAt" {
+		t.Errorf("field = %q, want checkedInAt", validation.Field)
+	}
+
+	// The rejected check-in stored no session, so the lot still has its space.
+	now = time.Date(2026, time.November, 17, 9, 0, 0, 0, time.UTC)
+	session, err := sessions.CheckIn(context.Background(), lot.ID, service.CheckInInput{Plate: "KA 01 AB 1234"})
+	if err != nil {
+		t.Fatalf("check in after a rejected zero start: %v", err)
+	}
+	if session.Status != domain.SessionActive {
+		t.Errorf("status = %q, want %q", session.Status, domain.SessionActive)
+	}
+}
+
+func TestCheckoutRejectsEndBeforeStart(t *testing.T) {
+	now := time.Date(2026, time.November, 17, 9, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	provider := &recordingProvider{}
+	sessions, sessionStore, paymentStore, lot := newSessionServiceWithClock(t, clock, provider)
+	ctx := context.Background()
+
+	session, err := sessions.CheckIn(ctx, lot.ID, service.CheckInInput{Plate: "KA 01 AB 1234"})
+	if err != nil {
+		t.Fatalf("check in: %v", err)
+	}
+
+	// The clock moves backwards between check-in and checkout.
+	now = now.Add(-time.Hour)
+	_, _, err = sessions.Checkout(ctx, session.ID)
+
+	var validation *domain.ValidationError
+	if !errors.As(err, &validation) {
+		t.Fatalf("checkout error = %v, want a ValidationError", err)
+	}
+	if validation.Field != "checkedOutAt" {
+		t.Errorf("field = %q, want checkedOutAt", validation.Field)
+	}
+
+	stored, err := sessionStore.Get(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("get stored session: %v", err)
+	}
+	if stored.Status != domain.SessionActive || stored.CheckedOutAt != nil {
+		t.Errorf("stored session = %+v, want ACTIVE with no check-out time", stored)
+	}
+	if _, err := paymentStore.GetBySession(ctx, session.ID); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("payment lookup error = %v, want ErrNotFound", err)
+	}
+	if len(provider.createCalls) != 0 {
+		t.Errorf("provider calls = %d, want none", len(provider.createCalls))
+	}
+}
+
+func TestCheckoutRejectsStoredBackwardInterval(t *testing.T) {
+	now := time.Date(2026, time.November, 17, 9, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	provider := &recordingProvider{}
+	sessions, sessionStore, paymentStore, lot := newSessionServiceWithClock(t, clock, provider)
+	ctx := context.Background()
+
+	start := now.Add(-2 * time.Hour)
+	end := start.Add(-time.Hour)
+	seeded := domain.Session{
+		ID:           "ses_backward",
+		LotID:        lot.ID,
+		Plate:        "KA 01 AB 1234",
+		Kind:         domain.KindStandard,
+		Status:       domain.SessionCheckedOut,
+		CheckedInAt:  start,
+		CheckedOutAt: &end,
+	}
+	if err := sessionStore.Create(ctx, seeded); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	_, _, err := sessions.Checkout(ctx, seeded.ID)
+
+	var validation *domain.ValidationError
+	if !errors.As(err, &validation) {
+		t.Fatalf("checkout error = %v, want a ValidationError", err)
+	}
+	if validation.Field != "checkedOutAt" {
+		t.Errorf("field = %q, want checkedOutAt", validation.Field)
+	}
+	if _, err := paymentStore.GetBySession(ctx, seeded.ID); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("payment lookup error = %v, want ErrNotFound", err)
+	}
+	if len(provider.createCalls) != 0 {
+		t.Errorf("provider calls = %d, want none", len(provider.createCalls))
+	}
+}
+
 // recordingNotifier records what the service tries to send and returns the
 // configured error, so notification behaviour is asserted without a provider.
 type recordingNotifier struct {

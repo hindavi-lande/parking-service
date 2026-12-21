@@ -54,6 +54,9 @@ func (s *PaymentService) CreateForCheckout(ctx context.Context, session domain.S
 	if s.provider == nil {
 		return domain.Payment{}, errors.New("create payment: no payment provider configured")
 	}
+	if err := domain.ValidateSessionTimes(session.CheckedInAt, session.CheckedOutAt); err != nil {
+		return domain.Payment{}, fmt.Errorf("validate session %q times: %w", session.ID, err)
+	}
 
 	existing, err := s.payments.GetBySession(ctx, session.ID)
 	switch {
@@ -375,6 +378,9 @@ func (s *PaymentService) applyStatus(ctx context.Context, payment domain.Payment
 // FeeAmount prices a finished session at hourlyRate minor units per started
 // hour with a one-hour minimum. It uses integer arithmetic only.
 func FeeAmount(session domain.Session, hourlyRate int64) (int64, error) {
+	if err := domain.ValidateSessionTimes(session.CheckedInAt, session.CheckedOutAt); err != nil {
+		return 0, err
+	}
 	if session.CheckedOutAt == nil {
 		return 0, &domain.ValidationError{Field: "checkedOutAt", Message: "is required to price a session"}
 	}

@@ -68,6 +68,14 @@ created. The number is used only to send the confirmation message described in
 [Notifications](#notifications); it is not stored on the session and not returned in the
 session response.
 
+Every session has a valid time window: `checkedInAt` must be non-zero and, when present,
+`checkedOutAt` must be non-zero and not before `checkedInAt`. A check-in whose start time is
+missing is rejected with `400 VALIDATION_FAILED` on field `checkedInAt` before the session is
+stored. Checkout computes its end time from the service clock; if that end is before the
+stored start, it answers `400 VALIDATION_FAILED` on field `checkedOutAt`, leaves the session
+`ACTIVE` and creates no payment. An end equal to the start is a valid zero-length stay and is
+billed the one-hour minimum.
+
 Example:
 
 ```bash
@@ -92,6 +100,8 @@ Every checkout prices the finished session and creates exactly one `PENDING` pay
 - The fee is the stay rounded up to the next started hour with a one-hour minimum, multiplied
   by the hourly rate. A one-minute stay, a stay of exactly 60 minutes and a zero-length stay
   are each billed one hour; 60 minutes 1 second and 90 minutes are billed two hours.
+- A session whose `checkedOutAt` is before its `checkedInAt` is rejected with
+  `400 VALIDATION_FAILED` on field `checkedOutAt` and creates no payment.
 - Amounts are integer minor units (5000 is INR 50.00), never floats. The currency is fixed at
   `INR`.
 - The rate is the lot's `hourlyRate`. A lot without one uses `PAYMENT_HOURLY_RATE`; `0` on
@@ -189,7 +199,7 @@ the same shape as the banking service, plus a stable `code`:
 
 | Status | Code                  | When                                              |
 | ------ | --------------------- | ------------------------------------------------- |
-| `400`  | `VALIDATION_FAILED`   | missing or malformed input, unknown JSON field or webhook provider |
+| `400`  | `VALIDATION_FAILED`   | missing or malformed input, unknown JSON field, invalid session time window or webhook provider |
 | `404`  | `NOT_FOUND`           | unknown lot, session or payment                   |
 | `409`  | `LOT_FULL`            | no active capacity left in the lot                 |
 | `409`  | `PAYMENT_NOT_PENDING` | the payment already reached a final status         |
