@@ -35,6 +35,39 @@ curl -s localhost:8080/healthz
 # {"status":"ok"}
 ```
 
+## Smoke test
+
+With the default `fake` provider and in-memory storage the happy path takes a couple of minutes.
+Start the service in one terminal:
+
+```bash
+PAYMENT_HOURLY_RATE=5000 make run
+```
+
+Then run this in another terminal (`jq` pulls the ids out of the responses):
+
+```bash
+curl -s localhost:8080/healthz
+
+lot=$(curl -s -X POST localhost:8080/api/v1/lots \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Central Plaza","address":"MG Road","capacity":2,"hourlyRate":5000}' | jq -r .id)
+
+session=$(curl -s -X POST "localhost:8080/api/v1/lots/$lot/check-ins" \
+  -H 'Content-Type: application/json' \
+  -d '{"plate":"ka 01 ab 1234","kind":"EV"}' | jq -r .id)
+
+payment=$(curl -s -X POST "localhost:8080/api/v1/sessions/$session/checkout" | jq -r .payment.id)
+
+curl -s -X POST localhost:8080/api/v1/payments/webhooks/fake \
+  -H 'Content-Type: application/json' \
+  -d "{\"paymentId\":\"$payment\",\"status\":\"PAID\"}"
+
+curl -s "localhost:8080/api/v1/payments/$payment"   # "status":"PAID"
+```
+
+For the automated suite run `make check` (gofmt, go vet, go test ./...).
+
 ## API
 
 Everything is versioned under `/api/v1`. Times are UTC, RFC 3339.
