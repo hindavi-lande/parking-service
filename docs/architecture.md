@@ -39,6 +39,11 @@ or `service` imports chi, `net/http` or the memory package.
 - **External providers** (SMS, payments, gate control) should follow the same pattern: an
   interface in the consuming package, a real implementation, and a no-op or log-only
   implementation selected by configuration for local development and tests.
+- **Pricing lives in the payment service.** `PaymentService` is the single owner of the
+  money rules: the applicable hourly rate (the lot's `hourlyRate`, then `PAYMENT_HOURLY_RATE`),
+  the stay rounded up to whole started hours with a one-hour minimum, and the currency fixed at
+  `INR`. `FeeBreakdownFor` is the one calculation behind both the checkout payment amount and
+  the session `feeBreakdown`; HTTP handlers only format its result and never price a stay.
 - **Stripe lives in one package.** `internal/payments/stripe` is the only package that holds
   the Stripe client, the secret key and the webhook signature check; it implements
   `payment.Provider`, and `internal/payments` picks between it and the fake provider from

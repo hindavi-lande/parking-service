@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -26,6 +27,25 @@ type sessionResponse struct {
 	CheckedOutAt *time.Time `json:"checkedOutAt,omitempty"`
 	// Payment is set only by checkout, so reading a session keeps its body.
 	Payment *paymentResponse `json:"payment,omitempty"`
+	// FeeBreakdown is set only for a completed session. An active session has
+	// no final fee yet, so the field is omitted from its JSON.
+	FeeBreakdown *feeBreakdownResponse `json:"feeBreakdown,omitempty"`
+}
+
+// feeBreakdownResponse is the priced stay of a completed session: how long the
+// vehicle stayed in whole hours and remaining minutes, the applicable hourly
+// rate and the total fee, both in minor units.
+type feeBreakdownResponse struct {
+	Duration   durationResponse `json:"duration"`
+	HourlyRate int64            `json:"hourlyRate"`
+	TotalFee   int64            `json:"totalFee"`
+}
+
+// durationResponse is the elapsed stay split into whole hours and the
+// remaining minutes, so a client never has to divide the total itself.
+type durationResponse struct {
+	Hours   int `json:"hours"`
+	Minutes int `json:"minutes"`
 }
 
 func toSessionResponse(session domain.Session) sessionResponse {
@@ -38,6 +58,38 @@ func toSessionResponse(session domain.Session) sessionResponse {
 		CheckedInAt:  session.CheckedInAt,
 		CheckedOutAt: session.CheckedOutAt,
 	}
+}
+
+// toFeeBreakdownResponse turns the service calculation into the wire shape,
+// splitting the elapsed stay into whole hours and remaining minutes.
+func toFeeBreakdownResponse(breakdown service.FeeBreakdown) feeBreakdownResponse {
+	return feeBreakdownResponse{
+		Duration: durationResponse{
+			Hours:   int(breakdown.Duration / time.Hour),
+			Minutes: int(breakdown.Duration%time.Hour / time.Minute),
+		},
+		HourlyRate: breakdown.HourlyRate,
+		TotalFee:   breakdown.Total,
+	}
+}
+
+// sessionResponseWithFee builds the session response and attaches the fee
+// breakdown only once the session has been checked out. The breakdown comes
+// from the payment service, so the response and the checkout payment are priced
+// by the same rules.
+func (a *API) sessionResponseWithFee(ctx context.Context, session domain.Session) (sessionResponse, error) {
+	response := toSessionResponse(session)
+	if session.Status != domain.SessionCheckedOut {
+		return response, nil
+	}
+
+	breakdown, err := a.payments.FeeBreakdown(ctx, session)
+	if err != nil {
+		return sessionResponse{}, err
+	}
+	fee := toFeeBreakdownResponse(breakdown)
+	response.FeeBreakdown = &fee
+	return response, nil
 }
 
 func (a *API) checkIn(w http.ResponseWriter, r *http.Request) {
@@ -57,8 +109,14 @@ func (a *API) checkIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	response, err := a.sessionResponseWithFee(r.Context(), session)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+
 	w.Header().Set("Location", "/api/v1/sessions/"+session.ID)
-	writeJSON(w, http.StatusCreated, toSessionResponse(session))
+	writeJSON(w, http.StatusCreated, response)
 }
 
 func (a *API) getSession(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +125,12 @@ func (a *API) getSession(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toSessionResponse(session))
+	response, err := a.sessionResponseWithFee(r.Context(), session)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (a *API) checkout(w http.ResponseWriter, r *http.Request) {
@@ -77,7 +140,11 @@ func (a *API) checkout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	response := toSessionResponse(session)
+	response, err := a.sessionResponseWithFee(r.Context(), session)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
 	payment := toPaymentResponse(created)
 	response.Payment = &payment
 	writeJSON(w, http.StatusOK, response)

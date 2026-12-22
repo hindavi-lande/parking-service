@@ -63,12 +63,7 @@ func (s *PaymentService) CreateForCheckout(ctx context.Context, session domain.S
 		return domain.Payment{}, fmt.Errorf("get payment for session %q: %w", session.ID, err)
 	}
 
-	lot, err := s.lots.Get(ctx, session.LotID)
-	if err != nil {
-		return domain.Payment{}, fmt.Errorf("get lot %q: %w", session.LotID, err)
-	}
-
-	amount, err := FeeAmount(session, s.hourlyRateFor(lot))
+	breakdown, err := s.FeeBreakdown(ctx, session)
 	if err != nil {
 		return domain.Payment{}, err
 	}
@@ -78,7 +73,7 @@ func (s *PaymentService) CreateForCheckout(ctx context.Context, session domain.S
 		ID:        newID(),
 		SessionID: session.ID,
 		LotID:     session.LotID,
-		Amount:    amount,
+		Amount:    breakdown.Total,
 		Currency:  domain.CurrencyINR,
 		Provider:  s.provider.Name(),
 		Status:    domain.PaymentPending,
@@ -125,6 +120,25 @@ func (s *PaymentService) CreateForCheckout(ctx context.Context, session domain.S
 		}
 	}
 	return pending, nil
+}
+
+// FeeBreakdown is the priced result of a finished session: how long the
+// vehicle stayed, the rate it is billed at and the total fee in minor units.
+type FeeBreakdown struct {
+	Duration   time.Duration
+	HourlyRate int64
+	Total      int64
+}
+
+// FeeBreakdown resolves the rate for the session's lot and prices the finished
+// session through the same calculation CreateForCheckout uses, so a session's
+// fee breakdown and its payment amount cannot drift apart.
+func (s *PaymentService) FeeBreakdown(ctx context.Context, session domain.Session) (FeeBreakdown, error) {
+	lot, err := s.lots.Get(ctx, session.LotID)
+	if err != nil {
+		return FeeBreakdown{}, fmt.Errorf("get lot %q: %w", session.LotID, err)
+	}
+	return FeeBreakdownFor(session, s.hourlyRateFor(lot))
 }
 
 // hourlyRateFor resolves the rate a lot is charged at. A lot rate always wins,
@@ -372,16 +386,39 @@ func (s *PaymentService) applyStatus(ctx context.Context, payment domain.Payment
 	return payment, nil
 }
 
+// FeeBreakdownFor prices a finished session at hourlyRate minor units per
+// started hour with a one-hour minimum. It is the single pricing calculation:
+// FeeAmount and PaymentService.FeeBreakdown both delegate to it, so the fee
+// breakdown and the payment amount cannot disagree.
+func FeeBreakdownFor(session domain.Session, hourlyRate int64) (FeeBreakdown, error) {
+	if session.CheckedOutAt == nil {
+		return FeeBreakdown{}, &domain.ValidationError{Field: "checkedOutAt", Message: "is required to price a session"}
+	}
+	if hourlyRate < 0 {
+		return FeeBreakdown{}, &domain.ValidationError{Field: "hourlyRate", Message: "must not be negative"}
+	}
+
+	// A stay that ends before it starts reports zero elapsed time; billing still
+	// charges the one-hour minimum through billableHours.
+	duration := session.CheckedOutAt.Sub(session.CheckedInAt)
+	if duration < 0 {
+		duration = 0
+	}
+	return FeeBreakdown{
+		Duration:   duration,
+		HourlyRate: hourlyRate,
+		Total:      billableHours(session.CheckedInAt, *session.CheckedOutAt) * hourlyRate,
+	}, nil
+}
+
 // FeeAmount prices a finished session at hourlyRate minor units per started
 // hour with a one-hour minimum. It uses integer arithmetic only.
 func FeeAmount(session domain.Session, hourlyRate int64) (int64, error) {
-	if session.CheckedOutAt == nil {
-		return 0, &domain.ValidationError{Field: "checkedOutAt", Message: "is required to price a session"}
+	breakdown, err := FeeBreakdownFor(session, hourlyRate)
+	if err != nil {
+		return 0, err
 	}
-	if hourlyRate < 0 {
-		return 0, &domain.ValidationError{Field: "hourlyRate", Message: "must not be negative"}
-	}
-	return billableHours(session.CheckedInAt, *session.CheckedOutAt) * hourlyRate, nil
+	return breakdown.Total, nil
 }
 
 // billableHours rounds the stay up to whole started hours and never returns

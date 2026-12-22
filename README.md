@@ -46,8 +46,8 @@ Everything is versioned under `/api/v1`. Times are UTC, RFC 3339.
 | `GET`  | `/api/v1/lots`                    | list lots, oldest first                            |
 | `GET`  | `/api/v1/lots/{lotID}`            | read one lot                                       |
 | `POST` | `/api/v1/lots/{lotID}/check-ins`  | check a vehicle in (`plate`, optional `kind`, optional `phone`) |
-| `GET`  | `/api/v1/sessions/{sessionID}`    | read one session                                   |
-| `POST` | `/api/v1/sessions/{sessionID}/checkout` | end an active session and create its payment; a repeated call returns that same payment |
+| `GET`  | `/api/v1/sessions/{sessionID}`    | read one session; a completed session includes its `feeBreakdown` |
+| `POST` | `/api/v1/sessions/{sessionID}/checkout` | end an active session, create its payment and return its `feeBreakdown`; a repeated call returns that same payment |
 | `GET`  | `/api/v1/payments/{paymentID}`    | read one payment with its status and timestamps    |
 | `POST` | `/api/v1/payments/webhooks/{provider}` | apply a provider callback to a pending payment |
 | `POST` | `/api/v1/payments/stripe/webhook` | apply a Stripe callback after verifying its signature |
@@ -81,9 +81,43 @@ curl -s -X POST localhost:8080/api/v1/lots/<lotID>/check-ins \
   -H 'Content-Type: application/json' \
   -d '{"plate":"ka 01 ab 1234","kind":"EV","phone":"+14155550123"}'
 
-# check out — the response carries the new payment alongside the session
+# check out — the response carries the session with its fee breakdown and the new payment
 curl -s -X POST localhost:8080/api/v1/sessions/<sessionID>/checkout
 ```
+
+### Sessions
+
+A completed session (`CHECKED_OUT`) carries a `feeBreakdown` next to the session fields. Here
+a vehicle parked at 09:00 and left at 11:30, so the stay is 2 hours 30 minutes and is billed
+three started hours at INR 50.00:
+
+```json
+{
+  "id": "ses_abc",
+  "lotId": "lot_xyz",
+  "plate": "KA 01 AB 1234",
+  "kind": "EV",
+  "status": "CHECKED_OUT",
+  "checkedInAt": "2024-05-01T09:00:00Z",
+  "checkedOutAt": "2024-05-01T11:30:00Z",
+  "feeBreakdown": {
+    "duration": { "hours": 2, "minutes": 30 },
+    "hourlyRate": 5000,
+    "totalFee": 15000
+  }
+}
+```
+
+- `duration` is the elapsed stay split into whole `hours` and the remaining `minutes`.
+- `hourlyRate` is the applicable rate in minor units (5000 is INR 50.00): the lot's
+  `hourlyRate`, falling back to `PAYMENT_HOURLY_RATE` when the lot has none.
+- `totalFee` is in minor units and follows the same rounded-up billable-hours rule as the
+  payment, including the one-hour minimum. A one-minute stay reports `hours: 0, minutes: 1`
+  and still totals one hour; the 2 hours 30 minutes above rounds up to three hours.
+- `totalFee` always equals the amount of the payment created by the same checkout, because
+  both are computed by the same service calculation.
+- An active session has no final fee yet, so `feeBreakdown` is omitted from the check-in
+  response and from `GET /api/v1/sessions/{sessionID}` until the session is checked out.
 
 ### Payments
 
@@ -91,7 +125,9 @@ Every checkout prices the finished session and creates exactly one `PENDING` pay
 
 - The fee is the stay rounded up to the next started hour with a one-hour minimum, multiplied
   by the hourly rate. A one-minute stay, a stay of exactly 60 minutes and a zero-length stay
-  are each billed one hour; 60 minutes 1 second and 90 minutes are billed two hours.
+  are each billed one hour; 60 minutes 1 second and 90 minutes are billed two hours. The same
+  rule produces the `feeBreakdown` returned on a completed session, so `totalFee` and the
+  payment amount always agree.
 - Amounts are integer minor units (5000 is INR 50.00), never floats. The currency is fixed at
   `INR`.
 - The rate is the lot's `hourlyRate`. A lot without one uses `PAYMENT_HOURLY_RATE`; `0` on
@@ -305,6 +341,9 @@ bodies. Services have unit tests with an injected clock.
   environment; `internal/service` and `internal/domain` import no provider SDK or HTTP
   client.
 - **One fee rule.** `PaymentService` owns the money rules: whole started hours with a
-  one-hour minimum, integer minor units, currency fixed at `INR`.
+  one-hour minimum, integer minor units, currency fixed at `INR`. `FeeBreakdownFor` is the one
+  pricing calculation behind both the checkout payment amount and the session `feeBreakdown`,
+  and the rate (lot `hourlyRate`, then `PAYMENT_HOURLY_RATE`) is resolved in one place.
+  Handlers only format the result and never price a stay themselves.
 - **One API style.** Versioned paths, problem+json errors, request ids, structured logs and
   graceful shutdown are in place before the first feature is added.

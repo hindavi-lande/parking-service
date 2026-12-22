@@ -137,6 +137,144 @@ func TestFeeAmountRoundsToStartedHoursWithMinimum(t *testing.T) {
 	}
 }
 
+// TestFeeBreakdownForShortAndMultiHourStays covers the shared pricing
+// calculation directly: the breakdown reports the exact elapsed stay, the rate
+// it was priced at and the rounded-up total, and agrees with FeeAmount.
+func TestFeeBreakdownForShortAndMultiHourStays(t *testing.T) {
+	cases := []struct {
+		name      string
+		stay      time.Duration
+		wantTotal int64
+	}{
+		{name: "one minute is billed the one-hour minimum", stay: time.Minute, wantTotal: 5000},
+		{name: "exactly one hour", stay: time.Hour, wantTotal: 5000},
+		{name: "ninety minutes round up to two hours", stay: 90 * time.Minute, wantTotal: 10_000},
+		{name: "two and a half hours round up to three", stay: 150 * time.Minute, wantTotal: 15_000},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := finishedSession("ses_breakdown", "lot_breakdown", tc.stay)
+			breakdown, err := service.FeeBreakdownFor(session, 5000)
+			if err != nil {
+				t.Fatalf("fee breakdown: %v", err)
+			}
+			if breakdown.Duration != tc.stay {
+				t.Errorf("duration = %v, want %v", breakdown.Duration, tc.stay)
+			}
+			if breakdown.HourlyRate != 5000 {
+				t.Errorf("hourly rate = %d, want 5000", breakdown.HourlyRate)
+			}
+			if breakdown.Total != tc.wantTotal {
+				t.Errorf("total = %d, want %d", breakdown.Total, tc.wantTotal)
+			}
+
+			amount, err := service.FeeAmount(session, 5000)
+			if err != nil {
+				t.Fatalf("fee amount: %v", err)
+			}
+			if amount != breakdown.Total {
+				t.Errorf("fee amount = %d, want the breakdown total %d", amount, breakdown.Total)
+			}
+		})
+	}
+}
+
+// TestFeeBreakdownRejectsASessionThatHasNotEnded covers an active session: the
+// service has no final fee to report and says so with a validation error.
+func TestFeeBreakdownRejectsASessionThatHasNotEnded(t *testing.T) {
+	active := domain.Session{
+		ID:          "ses_active",
+		LotID:       "lot_active",
+		Plate:       "KA 01 AB 1234",
+		Kind:        domain.KindStandard,
+		Status:      domain.SessionActive,
+		CheckedInAt: paymentClock,
+	}
+
+	_, err := service.FeeBreakdownFor(active, 5000)
+	var validation *domain.ValidationError
+	if !errors.As(err, &validation) {
+		t.Fatalf("error = %v, want a ValidationError", err)
+	}
+	if validation.Field != "checkedOutAt" {
+		t.Errorf("field = %q, want checkedOutAt", validation.Field)
+	}
+
+	provider := &recordingProvider{}
+	svc, _, lots := newPaymentService(t, provider, 2500)
+	lot := seededLot(t, lots, nil)
+	active.LotID = lot.ID
+
+	_, err = svc.FeeBreakdown(context.Background(), active)
+	if !errors.As(err, &validation) {
+		t.Fatalf("service error = %v, want a ValidationError", err)
+	}
+	if validation.Field != "checkedOutAt" {
+		t.Errorf("field = %q, want checkedOutAt", validation.Field)
+	}
+}
+
+// TestFeeBreakdownUsesLotRateOrDefault covers the rate precedence the payment
+// flow uses: a lot rate wins, zero is free parking, and a lot without a rate
+// falls back to the configured default. The checkout payment uses the same
+// total, so the breakdown and the amount cannot drift.
+func TestFeeBreakdownUsesLotRateOrDefault(t *testing.T) {
+	cases := []struct {
+		name     string
+		rate     *int
+		wantRate int64
+	}{
+		{name: "lot rate wins", rate: intPtr(5000), wantRate: 5000},
+		{name: "zero is free parking", rate: intPtr(0), wantRate: 0},
+		{name: "lot without a rate uses the configured one", rate: nil, wantRate: 2500},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &recordingProvider{}
+			svc, _, lots := newPaymentService(t, provider, 2500)
+			lot := seededLot(t, lots, tc.rate)
+			session := finishedSession("ses_rate_breakdown", lot.ID, 150*time.Minute)
+			ctx := context.Background()
+
+			breakdown, err := svc.FeeBreakdown(ctx, session)
+			if err != nil {
+				t.Fatalf("fee breakdown: %v", err)
+			}
+			if breakdown.Duration != 150*time.Minute {
+				t.Errorf("duration = %v, want 150m", breakdown.Duration)
+			}
+			if breakdown.HourlyRate != tc.wantRate {
+				t.Errorf("hourly rate = %d, want %d", breakdown.HourlyRate, tc.wantRate)
+			}
+			if want := 3 * tc.wantRate; breakdown.Total != want {
+				t.Errorf("total = %d, want %d", breakdown.Total, want)
+			}
+
+			created, err := svc.CreateForCheckout(ctx, session)
+			if err != nil {
+				t.Fatalf("create payment: %v", err)
+			}
+			if created.Amount != breakdown.Total {
+				t.Errorf("payment amount = %d, want the breakdown total %d", created.Amount, breakdown.Total)
+			}
+		})
+	}
+}
+
+func TestFeeBreakdownRejectsNegativeHourlyRate(t *testing.T) {
+	_, err := service.FeeBreakdownFor(finishedSession("ses_negative", "lot_negative", time.Hour), -1)
+
+	var validation *domain.ValidationError
+	if !errors.As(err, &validation) {
+		t.Fatalf("error = %v, want a ValidationError", err)
+	}
+	if validation.Field != "hourlyRate" {
+		t.Errorf("field = %q, want hourlyRate", validation.Field)
+	}
+}
+
 func TestCreateForCheckoutUsesLotRateOrDefault(t *testing.T) {
 	cases := []struct {
 		name string

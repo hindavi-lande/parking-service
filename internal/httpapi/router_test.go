@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,21 +63,65 @@ func newTestServerWithStores(t *testing.T, notifier notify.Notifier) (*httptest.
 func newTestServerWithProvider(t *testing.T, notifier notify.Notifier, provider payment.Provider) (*httptest.Server, *memory.PaymentStore) {
 	t.Helper()
 
+	return newTestServerWithProviderAndClock(t, notifier, provider, time.Now)
+}
+
+// newTestServerWithClock builds the real router with the fake payment provider
+// and a clock the test owns, so a test can move time between check-in and
+// checkout and assert the fee of a multi-hour stay.
+func newTestServerWithClock(t *testing.T, clock func() time.Time) (*httptest.Server, *memory.PaymentStore) {
+	t.Helper()
+
+	provider, err := payments.FromSettings(payments.Settings{Name: payment.FakeProviderName})
+	if err != nil {
+		t.Fatalf("build payment provider: %v", err)
+	}
+	return newTestServerWithProviderAndClock(t, nil, provider, clock)
+}
+
+// newTestServerWithProviderAndClock is newTestServerWithProvider with an
+// injected clock shared by the lot, session and payment services.
+func newTestServerWithProviderAndClock(t *testing.T, notifier notify.Notifier, provider payment.Provider, clock func() time.Time) (*httptest.Server, *memory.PaymentStore) {
+	t.Helper()
+
 	lots := memory.NewLotStore()
 	sessions := memory.NewSessionStore()
 	paymentStore := memory.NewPaymentStore()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	paymentService := service.NewPaymentService(paymentStore, lots, provider, testHourlyRate, time.Now)
+	paymentService := service.NewPaymentService(paymentStore, lots, provider, testHourlyRate, clock)
 
 	server := httptest.NewServer(httpapi.NewRouter(
-		service.NewLotService(lots, time.Now),
-		service.NewSessionService(lots, sessions, paymentService, time.Now, notifier, logger),
+		service.NewLotService(lots, clock),
+		service.NewSessionService(lots, sessions, paymentService, clock, notifier, logger),
 		paymentService,
 		logger,
 	))
 	t.Cleanup(server.Close)
 	return server, paymentStore
+}
+
+// testClock is a clock a handler test moves forward between requests. It is
+// guarded by a mutex because the router reads it from its own goroutine.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock(start time.Time) *testClock {
+	return &testClock{now: start}
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
 }
 
 // recordingNotifier records the messages the service tried to send so the HTTP
@@ -158,14 +203,29 @@ type lotBody struct {
 }
 
 type sessionBody struct {
-	ID           string       `json:"id"`
-	LotID        string       `json:"lotId"`
-	Plate        string       `json:"plate"`
-	Kind         string       `json:"kind"`
-	Status       string       `json:"status"`
-	CheckedInAt  time.Time    `json:"checkedInAt"`
-	CheckedOutAt *time.Time   `json:"checkedOutAt"`
-	Payment      *paymentBody `json:"payment"`
+	ID           string            `json:"id"`
+	LotID        string            `json:"lotId"`
+	Plate        string            `json:"plate"`
+	Kind         string            `json:"kind"`
+	Status       string            `json:"status"`
+	CheckedInAt  time.Time         `json:"checkedInAt"`
+	CheckedOutAt *time.Time        `json:"checkedOutAt"`
+	Payment      *paymentBody      `json:"payment"`
+	FeeBreakdown *feeBreakdownBody `json:"feeBreakdown"`
+}
+
+// feeBreakdownBody is the fee breakdown of a completed session in the wire
+// shape: the stay split into whole hours and remaining minutes, the applicable
+// hourly rate and the total fee, both in minor units.
+type feeBreakdownBody struct {
+	Duration   durationBody `json:"duration"`
+	HourlyRate int64        `json:"hourlyRate"`
+	TotalFee   int64        `json:"totalFee"`
+}
+
+type durationBody struct {
+	Hours   int `json:"hours"`
+	Minutes int `json:"minutes"`
 }
 
 type paymentBody struct {
@@ -423,6 +483,145 @@ func TestCheckInAndCheckout(t *testing.T) {
 	}
 	if checkedOut.Payment == nil || repeated.Payment.ID != checkedOut.Payment.ID {
 		t.Errorf("second checkout payment = %+v, want the payment %+v of the first checkout", repeated.Payment, checkedOut.Payment)
+	}
+}
+
+// TestActiveSessionOmitsFeeBreakdown covers an active session: it has no final
+// fee yet, so check-in and the read omit the feeBreakdown field entirely.
+func TestActiveSessionOmitsFeeBreakdown(t *testing.T) {
+	server := newTestServer(t)
+	lot := createLot(t, server, 1)
+	session := checkInVehicle(t, server, lot.ID, "KA 01 AB 1234")
+
+	if session.FeeBreakdown != nil {
+		t.Errorf("check-in response = %+v, want no fee breakdown for an active session", session)
+	}
+
+	resp, payload := request(t, server, http.MethodGet, "/api/v1/sessions/"+session.ID, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get session status = %d, want 200, body = %s", resp.StatusCode, payload)
+	}
+	active := decode[sessionBody](t, payload)
+	if active.Status != "ACTIVE" {
+		t.Errorf("status = %q, want ACTIVE", active.Status)
+	}
+	if active.FeeBreakdown != nil {
+		t.Errorf("get session response = %+v, want no fee breakdown for an active session", active)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		t.Fatalf("decode response %q: %v", payload, err)
+	}
+	if _, ok := raw["feeBreakdown"]; ok {
+		t.Errorf("get session response %s carries a fee breakdown, want it omitted for an active session", payload)
+	}
+}
+
+// TestCompletedSessionReturnsFeeBreakdown covers a finished session: checkout
+// and the read both carry the fee breakdown, with the stay split into whole
+// hours and remaining minutes, the applicable hourly rate and the total fee.
+// A short stay is billed the one-hour minimum and longer stays round up to
+// whole started hours.
+func TestCompletedSessionReturnsFeeBreakdown(t *testing.T) {
+	start := time.Date(2026, time.November, 17, 9, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name        string
+		stay        time.Duration
+		wantHours   int
+		wantMinutes int
+		wantTotal   int64
+	}{
+		{name: "short stay is billed the one-hour minimum", stay: time.Minute, wantHours: 0, wantMinutes: 1, wantTotal: testHourlyRate},
+		{name: "ninety minutes round up to two hours", stay: 90 * time.Minute, wantHours: 1, wantMinutes: 30, wantTotal: 2 * testHourlyRate},
+		{name: "two and a half hours round up to three", stay: 150 * time.Minute, wantHours: 2, wantMinutes: 30, wantTotal: 3 * testHourlyRate},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newTestClock(start)
+			server, _ := newTestServerWithClock(t, clock.Now)
+			lot := createLot(t, server, 1)
+			session := checkInVehicle(t, server, lot.ID, "KA 01 AB 1234")
+			clock.Advance(tc.stay)
+
+			resp, payload := request(t, server, http.MethodPost, "/api/v1/sessions/"+session.ID+"/checkout", nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("checkout status = %d, body = %s", resp.StatusCode, payload)
+			}
+			checkedOut := decode[sessionBody](t, payload)
+			want := feeBreakdownBody{
+				Duration:   durationBody{Hours: tc.wantHours, Minutes: tc.wantMinutes},
+				HourlyRate: testHourlyRate,
+				TotalFee:   tc.wantTotal,
+			}
+			if checkedOut.FeeBreakdown == nil {
+				t.Fatalf("checkout response %+v has no fee breakdown", checkedOut)
+			}
+			if *checkedOut.FeeBreakdown != want {
+				t.Errorf("feeBreakdown = %+v, want %+v", *checkedOut.FeeBreakdown, want)
+			}
+			if checkedOut.Payment == nil {
+				t.Fatalf("checkout response %+v has no payment", checkedOut)
+			}
+			if checkedOut.Payment.Amount != want.TotalFee {
+				t.Errorf("payment amount = %d, want the fee breakdown total %d", checkedOut.Payment.Amount, want.TotalFee)
+			}
+
+			// Reading the completed session carries the same breakdown, still
+			// without the payment, which stays a checkout-only field.
+			resp, payload = request(t, server, http.MethodGet, "/api/v1/sessions/"+session.ID, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("get session status = %d, want 200, body = %s", resp.StatusCode, payload)
+			}
+			stored := decode[sessionBody](t, payload)
+			if stored.FeeBreakdown == nil {
+				t.Fatalf("get session response %+v has no fee breakdown", stored)
+			}
+			if *stored.FeeBreakdown != want {
+				t.Errorf("feeBreakdown = %+v, want %+v", *stored.FeeBreakdown, want)
+			}
+			if stored.Payment != nil {
+				t.Errorf("get session response = %+v, want no payment outside checkout", stored)
+			}
+		})
+	}
+}
+
+// TestCompletedSessionFeeBreakdownUsesLotHourlyRate covers the applicable rate
+// in the response: a lot with its own rate reports that rate, not the
+// configured default.
+func TestCompletedSessionFeeBreakdownUsesLotHourlyRate(t *testing.T) {
+	clock := newTestClock(time.Date(2026, time.November, 17, 9, 0, 0, 0, time.UTC))
+	server, _ := newTestServerWithClock(t, clock.Now)
+
+	resp, payload := request(t, server, http.MethodPost, "/api/v1/lots", map[string]any{
+		"name":       "Central Plaza",
+		"address":    "MG Road",
+		"capacity":   1,
+		"hourlyRate": 7500,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create lot status = %d, body = %s", resp.StatusCode, payload)
+	}
+	lot := decode[lotBody](t, payload)
+	session := checkInVehicle(t, server, lot.ID, "KA 01 AB 1234")
+	clock.Advance(30 * time.Minute)
+
+	resp, payload = request(t, server, http.MethodPost, "/api/v1/sessions/"+session.ID+"/checkout", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("checkout status = %d, body = %s", resp.StatusCode, payload)
+	}
+	checkedOut := decode[sessionBody](t, payload)
+	want := feeBreakdownBody{
+		Duration:   durationBody{Hours: 0, Minutes: 30},
+		HourlyRate: 7500,
+		TotalFee:   7500,
+	}
+	if checkedOut.FeeBreakdown == nil {
+		t.Fatalf("checkout response %+v has no fee breakdown", checkedOut)
+	}
+	if *checkedOut.FeeBreakdown != want {
+		t.Errorf("feeBreakdown = %+v, want %+v", *checkedOut.FeeBreakdown, want)
 	}
 }
 
