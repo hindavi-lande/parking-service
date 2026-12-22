@@ -98,12 +98,24 @@ func (s *SessionService) CheckIn(ctx context.Context, lotID string, input CheckI
 	return session, nil
 }
 
-// createActiveSession enforces the lot capacity and inserts the session under
-// one lock. The lock is released before the confirmation is sent, so a slow
-// provider cannot block other check-ins.
+// createActiveSession enforces the one-active-session-per-plate rule and the
+// lot capacity, then inserts the session under one lock. The lock is released
+// before the confirmation is sent, so a slow provider cannot block other
+// check-ins.
 func (s *SessionService) createActiveSession(ctx context.Context, lot domain.Lot, plate string, kind domain.SessionKind) (domain.Session, error) {
 	s.checkInMu.Lock()
 	defer s.checkInMu.Unlock()
+
+	// A plate may hold only one active session at a time, in any lot. Checking
+	// this before capacity means a repeated plate still gets the duplicate
+	// conflict when the lot is full.
+	alreadyActive, err := s.sessions.HasActiveByPlate(ctx, plate)
+	if err != nil {
+		return domain.Session{}, fmt.Errorf("check active sessions for plate %q: %w", plate, err)
+	}
+	if alreadyActive {
+		return domain.Session{}, fmt.Errorf("plate %q: %w", plate, domain.ErrSessionAlreadyActive)
+	}
 
 	active, err := s.sessions.CountActiveByLot(ctx, lot.ID)
 	if err != nil {

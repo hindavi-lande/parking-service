@@ -57,6 +57,10 @@ Everything is versioned under `/api/v1`. Times are UTC, RFC 3339.
 collapsed and the value is upper-cased. A plate is 2–15 characters: letters, digits, spaces
 and hyphens.
 
+A plate can have only one active session at a time across all lots. A check-in for a plate
+that is already parked answers `409 SESSION_ALREADY_ACTIVE` and creates nothing; a
+checked-out session does not block a later check-in for the same plate.
+
 `hourlyRate` is optional on a lot and is an integer in minor units (5000 is INR 50.00). When
 it is omitted the lot stores `null` and the payment falls back to `PAYMENT_HOURLY_RATE`; `0`
 is accepted and means free parking. A negative rate is rejected with `400 VALIDATION_FAILED`
@@ -193,6 +197,7 @@ the same shape as the banking service, plus a stable `code`:
 | `404`  | `NOT_FOUND`           | unknown lot, session or payment                   |
 | `409`  | `LOT_FULL`            | no active capacity left in the lot                 |
 | `409`  | `PAYMENT_NOT_PENDING` | the payment already reached a final status         |
+| `409`  | `SESSION_ALREADY_ACTIVE` | the plate already has an active parking session   |
 | `500`  | `INTERNAL_ERROR`      | unexpected failure; details are logged, not returned |
 | `502`  | `PROVIDER_ERROR`      | the payment provider timed out or answered 5xx; the payment is still `PENDING` |
 

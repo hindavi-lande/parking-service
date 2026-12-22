@@ -24,6 +24,8 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeProblem(w, r, http.StatusNotFound, "NOT_FOUND", "The requested resource does not exist.")
 	case errors.Is(err, domain.ErrLotFull):
 		writeProblem(w, r, http.StatusConflict, "LOT_FULL", "The lot has no free capacity.")
+	case errors.Is(err, domain.ErrSessionAlreadyActive):
+		writeProblem(w, r, http.StatusConflict, "SESSION_ALREADY_ACTIVE", "The vehicle already has an active parking session.")
 	case errors.Is(err, domain.ErrSessionNotActive):
 		writeProblem(w, r, http.StatusConflict, "SESSION_NOT_ACTIVE", "The session has already been checked out.")
 	case errors.Is(err, domain.ErrPaymentNotPending):

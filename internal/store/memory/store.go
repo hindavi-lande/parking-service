@@ -102,6 +102,17 @@ func (s *SessionStore) CountActiveByLot(_ context.Context, lotID string) (int, e
 	return count, nil
 }
 
+func (s *SessionStore) HasActiveByPlate(_ context.Context, plate string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, session := range s.sessions {
+		if session.Plate == plate && session.Status == domain.SessionActive {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func clone(session domain.Session) domain.Session {
 	if session.CheckedOutAt != nil {
 		checkedOutAt := *session.CheckedOutAt

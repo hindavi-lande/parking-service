@@ -22,6 +22,9 @@ type SessionStore interface {
 	Get(ctx context.Context, id string) (domain.Session, error)
 	Update(ctx context.Context, session domain.Session) error
 	CountActiveByLot(ctx context.Context, lotID string) (int, error)
+	// HasActiveByPlate reports whether the exact normalized plate already has a
+	// session that is still active, in any lot.
+	HasActiveByPlate(ctx context.Context, plate string) (bool, error)
 }
 
 // PaymentStore stores the payment of a session. A session has at most one

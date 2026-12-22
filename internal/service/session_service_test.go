@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,6 +63,30 @@ func newServices(t *testing.T) (*service.LotService, *service.SessionService, do
 
 	lotService, sessionService, _, lot := newHarness(t, nil, nil)
 	return lotService, sessionService, lot
+}
+
+// newSessionStores wires the lot and session services onto fresh in-memory
+// stores with the fixed test clock and returns the session store too, so a test
+// can count stored sessions and create lots of its own capacity.
+func newSessionStores(t *testing.T) (*service.LotService, *service.SessionService, *memory.SessionStore) {
+	t.Helper()
+
+	fixed := time.Date(2026, time.November, 17, 9, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return fixed }
+
+	lots := memory.NewLotStore()
+	sessions := memory.NewSessionStore()
+	paymentStore := memory.NewPaymentStore()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	provider, err := payments.FromSettings(payments.Settings{Name: payment.FakeProviderName})
+	if err != nil {
+		t.Fatalf("build payment provider: %v", err)
+	}
+	lotService := service.NewLotService(lots, clock)
+	paymentService := service.NewPaymentService(paymentStore, lots, provider, defaultTestHourlyRate, clock)
+	sessionService := service.NewSessionService(lots, sessions, paymentService, clock, nil, logger)
+	return lotService, sessionService, sessions
 }
 
 // recordingNotifier records what the service tries to send and returns the
@@ -152,6 +177,173 @@ func TestCheckInRejectsUnknownLot(t *testing.T) {
 	_, err := sessions.CheckIn(context.Background(), "missing", service.CheckInInput{Plate: "KA 01 AB 1234"})
 	if !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestCheckInRejectsDuplicateActiveSessionForSamePlate(t *testing.T) {
+	lotService, sessions, store := newSessionStores(t)
+	ctx := context.Background()
+
+	lot, err := lotService.Create(ctx, service.CreateLotInput{
+		Name:     "Central Plaza",
+		Address:  "MG Road",
+		Capacity: 2,
+	})
+	if err != nil {
+		t.Fatalf("create lot: %v", err)
+	}
+
+	first, err := sessions.CheckIn(ctx, lot.ID, service.CheckInInput{Plate: "ka 01 ab 1234"})
+	if err != nil {
+		t.Fatalf("first check in: %v", err)
+	}
+
+	// The same plate, in any case and spacing, is the same normalized plate.
+	_, err = sessions.CheckIn(ctx, lot.ID, service.CheckInInput{Plate: " KA 01 AB 1234 "})
+	if !errors.Is(err, domain.ErrSessionAlreadyActive) {
+		t.Fatalf("duplicate check in error = %v, want ErrSessionAlreadyActive", err)
+	}
+
+	active, err := store.CountActiveByLot(ctx, lot.ID)
+	if err != nil {
+		t.Fatalf("count active sessions: %v", err)
+	}
+	if active != 1 {
+		t.Errorf("active sessions = %d, want only the first", active)
+	}
+
+	// The rejected duplicate took no capacity, so a different plate still parks.
+	second, err := sessions.CheckIn(ctx, lot.ID, service.CheckInInput{Plate: "KA 02 CD 5678"})
+	if err != nil {
+		t.Fatalf("check in a different plate: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Errorf("second session id = %q, want a new session", second.ID)
+	}
+}
+
+func TestCheckInRejectsDuplicateActiveSessionAcrossLots(t *testing.T) {
+	lotService, sessions, store := newSessionStores(t)
+	ctx := context.Background()
+
+	firstLot, err := lotService.Create(ctx, service.CreateLotInput{Name: "First Plaza", Address: "MG Road", Capacity: 1})
+	if err != nil {
+		t.Fatalf("create first lot: %v", err)
+	}
+	secondLot, err := lotService.Create(ctx, service.CreateLotInput{Name: "Second Plaza", Address: "MG Road", Capacity: 1})
+	if err != nil {
+		t.Fatalf("create second lot: %v", err)
+	}
+
+	if _, err := sessions.CheckIn(ctx, firstLot.ID, service.CheckInInput{Plate: "KA 01 AB 1234"}); err != nil {
+		t.Fatalf("check in to the first lot: %v", err)
+	}
+	// Filling the second lot proves the plate check runs before the capacity one:
+	// the repeated plate still answers with the duplicate conflict, not LOT_FULL.
+	if _, err := sessions.CheckIn(ctx, secondLot.ID, service.CheckInInput{Plate: "KA 02 CD 5678"}); err != nil {
+		t.Fatalf("check in to the second lot: %v", err)
+	}
+
+	_, err = sessions.CheckIn(ctx, secondLot.ID, service.CheckInInput{Plate: "KA 01 AB 1234"})
+	if !errors.Is(err, domain.ErrSessionAlreadyActive) {
+		t.Fatalf("duplicate check in error = %v, want ErrSessionAlreadyActive", err)
+	}
+
+	active, err := store.CountActiveByLot(ctx, secondLot.ID)
+	if err != nil {
+		t.Fatalf("count active sessions: %v", err)
+	}
+	if active != 1 {
+		t.Errorf("active sessions = %d, want only the other vehicle", active)
+	}
+}
+
+func TestCheckInAllowsSamePlateAfterCheckout(t *testing.T) {
+	lotService, sessions, store := newSessionStores(t)
+	ctx := context.Background()
+
+	lot, err := lotService.Create(ctx, service.CreateLotInput{Name: "Central Plaza", Address: "MG Road", Capacity: 1})
+	if err != nil {
+		t.Fatalf("create lot: %v", err)
+	}
+
+	first, err := sessions.CheckIn(ctx, lot.ID, service.CheckInInput{Plate: "KA 01 AB 1234"})
+	if err != nil {
+		t.Fatalf("first check in: %v", err)
+	}
+	if _, _, err := sessions.Checkout(ctx, first.ID); err != nil {
+		t.Fatalf("checkout: %v", err)
+	}
+
+	second, err := sessions.CheckIn(ctx, lot.ID, service.CheckInInput{Plate: "KA 01 AB 1234"})
+	if err != nil {
+		t.Fatalf("check in after checkout: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Errorf("second session id = %q, want a new session", second.ID)
+	}
+	if second.Status != domain.SessionActive {
+		t.Errorf("status = %q, want %q", second.Status, domain.SessionActive)
+	}
+
+	active, err := store.CountActiveByLot(ctx, lot.ID)
+	if err != nil {
+		t.Fatalf("count active sessions: %v", err)
+	}
+	if active != 1 {
+		t.Errorf("active sessions = %d, want only the new session", active)
+	}
+}
+
+func TestCheckInAllowsDifferentPlatesConcurrently(t *testing.T) {
+	lotService, sessions, store := newSessionStores(t)
+	ctx := context.Background()
+
+	lot, err := lotService.Create(ctx, service.CreateLotInput{Name: "Central Plaza", Address: "MG Road", Capacity: 2})
+	if err != nil {
+		t.Fatalf("create lot: %v", err)
+	}
+
+	plates := []string{"KA 01 AB 1234", "KA 02 CD 5678"}
+	var wg sync.WaitGroup
+	results := make(chan domain.Session, len(plates))
+	errs := make(chan error, len(plates))
+	for _, plate := range plates {
+		wg.Add(1)
+		go func(plate string) {
+			defer wg.Done()
+			session, err := sessions.CheckIn(ctx, lot.ID, service.CheckInInput{Plate: plate})
+			if err != nil {
+				errs <- err
+				return
+			}
+			results <- session
+		}(plate)
+	}
+	wg.Wait()
+	close(results)
+	close(errs)
+
+	for err := range errs {
+		t.Errorf("concurrent check in: %v", err)
+	}
+	created := 0
+	for session := range results {
+		created++
+		if session.Status != domain.SessionActive {
+			t.Errorf("session status = %q, want %q", session.Status, domain.SessionActive)
+		}
+	}
+	if created != len(plates) {
+		t.Fatalf("created sessions = %d, want %d", created, len(plates))
+	}
+
+	active, err := store.CountActiveByLot(ctx, lot.ID)
+	if err != nil {
+		t.Fatalf("count active sessions: %v", err)
+	}
+	if active != len(plates) {
+		t.Errorf("active sessions = %d, want %d", active, len(plates))
 	}
 }
 

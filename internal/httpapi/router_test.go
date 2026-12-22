@@ -451,6 +451,73 @@ func TestCheckInRejectsFullLot(t *testing.T) {
 	}
 }
 
+func TestCheckInRejectsDuplicateActiveSession(t *testing.T) {
+	server := newTestServer(t)
+	lot := createLot(t, server, 2)
+
+	first := checkInVehicle(t, server, lot.ID, "KA 01 AB 1234")
+
+	resp, payload := request(t, server, http.MethodPost, "/api/v1/lots/"+lot.ID+"/check-ins", map[string]any{
+		"plate": "ka 01 ab 1234",
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate check-in status = %d, want 409, body = %s", resp.StatusCode, payload)
+	}
+	body := decode[problemBody](t, payload)
+	if body.Code != "SESSION_ALREADY_ACTIVE" {
+		t.Errorf("code = %q, want SESSION_ALREADY_ACTIVE", body.Code)
+	}
+	if body.Status != http.StatusConflict || body.Detail == "" {
+		t.Errorf("problem = %+v, want a 409 with a detail", body)
+	}
+	if body.Instance != "/api/v1/lots/"+lot.ID+"/check-ins" {
+		t.Errorf("instance = %q, want the check-in path", body.Instance)
+	}
+	if contentType := resp.Header.Get("Content-Type"); !strings.HasPrefix(contentType, "application/problem+json") {
+		t.Errorf("Content-Type = %q, want application/problem+json", contentType)
+	}
+
+	// The rejected duplicate took no capacity, so a different plate still parks.
+	second := checkInVehicle(t, server, lot.ID, "KA 02 CD 5678")
+	if second.ID == first.ID || second.Status != "ACTIVE" {
+		t.Errorf("second session = %+v, want a new active session", second)
+	}
+}
+
+func TestCheckInAllowsSamePlateAfterCheckout(t *testing.T) {
+	server := newTestServer(t)
+	lot := createLot(t, server, 1)
+
+	first := checkInVehicle(t, server, lot.ID, "KA 01 AB 1234")
+	resp, payload := request(t, server, http.MethodPost, "/api/v1/sessions/"+first.ID+"/checkout", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("checkout status = %d, body = %s", resp.StatusCode, payload)
+	}
+
+	again := checkInVehicle(t, server, lot.ID, "KA 01 AB 1234")
+	if again.ID == first.ID {
+		t.Errorf("second session id = %q, want a new session", again.ID)
+	}
+	if again.Status != "ACTIVE" {
+		t.Errorf("status = %q, want ACTIVE", again.Status)
+	}
+}
+
+func TestCheckInAllowsDifferentPlates(t *testing.T) {
+	server := newTestServer(t)
+	lot := createLot(t, server, 2)
+
+	first := checkInVehicle(t, server, lot.ID, "KA 01 AB 1234")
+	second := checkInVehicle(t, server, lot.ID, "KA 02 CD 5678")
+
+	if first.ID == second.ID {
+		t.Errorf("session ids are both %q, want distinct sessions", first.ID)
+	}
+	if first.Status != "ACTIVE" || second.Status != "ACTIVE" {
+		t.Errorf("sessions = %+v and %+v, want both ACTIVE", first, second)
+	}
+}
+
 func TestValidationErrorsAreProblemResponses(t *testing.T) {
 	server := newTestServer(t)
 

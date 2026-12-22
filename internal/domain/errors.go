@@ -10,6 +10,9 @@ var (
 	ErrNotFound = errors.New("not found")
 	// ErrLotFull means the lot has no free capacity for another vehicle.
 	ErrLotFull = errors.New("lot is full")
+	// ErrSessionAlreadyActive means the plate already has an active parking
+	// session, so a second overlapping session is rejected.
+	ErrSessionAlreadyActive = errors.New("session already active for plate")
 	// ErrSessionNotActive means the session has already been checked out.
 	ErrSessionNotActive = errors.New("session is not active")
 	// ErrPaymentNotPending means the payment already reached a terminal status
