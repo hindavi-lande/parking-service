@@ -76,6 +76,9 @@ func (s *SessionService) CheckIn(ctx context.Context, lotID string, input CheckI
 		Status:      domain.SessionActive,
 		CheckedInAt: s.now().UTC(),
 	}
+	if err := session.ValidateTimeRange(); err != nil {
+		return domain.Session{}, err
+	}
 	if err := s.sessions.Create(ctx, session); err != nil {
 		return domain.Session{}, fmt.Errorf("create session: %w", err)
 	}
@@ -104,6 +107,10 @@ func (s *SessionService) Checkout(ctx context.Context, id string) (domain.Sessio
 	checkedOutAt := s.now().UTC()
 	session.Status = domain.SessionCheckedOut
 	session.CheckedOutAt = &checkedOutAt
+
+	if err := session.ValidateTimeRange(); err != nil {
+		return domain.Session{}, err
+	}
 
 	if err := s.sessions.Update(ctx, session); err != nil {
 		return domain.Session{}, fmt.Errorf("update session %q: %w", id, err)

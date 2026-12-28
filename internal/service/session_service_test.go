@@ -121,6 +121,114 @@ func TestCheckoutTwiceIsAConflict(t *testing.T) {
 	}
 }
 
+func TestCheckInRejectsZeroClock(t *testing.T) {
+	lots := memory.NewLotStore()
+	sessions := memory.NewSessionStore()
+	lotService := service.NewLotService(lots, nil)
+	sessionService := service.NewSessionService(lots, sessions, func() time.Time { return time.Time{} })
+	ctx := context.Background()
+
+	lot, err := lotService.Create(ctx, service.CreateLotInput{
+		Name:     "Central Plaza",
+		Address:  "MG Road",
+		Capacity: 1,
+	})
+	if err != nil {
+		t.Fatalf("create lot: %v", err)
+	}
+
+	_, err = sessionService.CheckIn(ctx, lot.ID, service.CheckInInput{Plate: "KA 01 AB 1234"})
+	var validation *domain.ValidationError
+	if !errors.As(err, &validation) {
+		t.Fatalf("error = %v, want a ValidationError", err)
+	}
+	if validation.Field != "checkedInAt" {
+		t.Errorf("field = %q, want checkedInAt", validation.Field)
+	}
+
+	active, err := sessions.CountActiveByLot(ctx, lot.ID)
+	if err != nil {
+		t.Fatalf("count active sessions: %v", err)
+	}
+	if active != 0 {
+		t.Errorf("active sessions = %d, want 0 after a rejected check in", active)
+	}
+}
+
+func TestCheckoutRejectsClockBeforeCheckIn(t *testing.T) {
+	var current time.Time
+	clock := func() time.Time { return current }
+
+	lots := memory.NewLotStore()
+	sessions := memory.NewSessionStore()
+	lotService := service.NewLotService(lots, clock)
+	sessionService := service.NewSessionService(lots, sessions, clock)
+	ctx := context.Background()
+
+	current = time.Date(2026, time.November, 17, 9, 0, 0, 0, time.UTC)
+	lot, err := lotService.Create(ctx, service.CreateLotInput{
+		Name:     "Central Plaza",
+		Address:  "MG Road",
+		Capacity: 1,
+	})
+	if err != nil {
+		t.Fatalf("create lot: %v", err)
+	}
+
+	session, err := sessionService.CheckIn(ctx, lot.ID, service.CheckInInput{Plate: "KA 01 AB 1234"})
+	if err != nil {
+		t.Fatalf("check in: %v", err)
+	}
+
+	current = current.Add(-time.Minute)
+	_, err = sessionService.Checkout(ctx, session.ID)
+	var validation *domain.ValidationError
+	if !errors.As(err, &validation) {
+		t.Fatalf("error = %v, want a ValidationError", err)
+	}
+	if validation.Field != "checkedOutAt" {
+		t.Errorf("field = %q, want checkedOutAt", validation.Field)
+	}
+	if validation.Message == "" {
+		t.Error("message is empty, want a useful message")
+	}
+
+	stored, err := sessionService.Get(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if stored.Status != domain.SessionActive {
+		t.Errorf("status = %q, want %q", stored.Status, domain.SessionActive)
+	}
+	if stored.CheckedOutAt != nil {
+		t.Errorf("checkedOutAt = %v, want nil after a rejected checkout", stored.CheckedOutAt)
+	}
+}
+
+func TestCheckoutAtCheckInInstantIsAllowed(t *testing.T) {
+	_, sessions, lot := newServices(t)
+	ctx := context.Background()
+
+	session, err := sessions.CheckIn(ctx, lot.ID, service.CheckInInput{Plate: "KA 01 AB 1234"})
+	if err != nil {
+		t.Fatalf("check in: %v", err)
+	}
+
+	checkedOut, err := sessions.Checkout(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("checkout: %v", err)
+	}
+	if checkedOut.CheckedOutAt == nil {
+		t.Fatal("checkedOutAt is nil")
+	}
+	if !checkedOut.CheckedOutAt.Equal(checkedOut.CheckedInAt) {
+		t.Errorf("checkedOutAt = %v, want it equal to checkedInAt %v", checkedOut.CheckedOutAt, checkedOut.CheckedInAt)
+	}
+	if checkedOut.Status != domain.SessionCheckedOut {
+		t.Errorf("status = %q, want %q", checkedOut.Status, domain.SessionCheckedOut)
+	}
+}
+
 func TestCreateLotValidatesInput(t *testing.T) {
 	lotService := service.NewLotService(memory.NewLotStore(), nil)
 

@@ -29,3 +29,16 @@ type Session struct {
 	CheckedInAt  time.Time
 	CheckedOutAt *time.Time
 }
+
+// ValidateTimeRange checks that a session has a start time and that any end
+// time is not earlier than the start time. Active sessions have no end time, so
+// a nil CheckedOutAt is valid. An end time equal to the start time is allowed.
+func (s Session) ValidateTimeRange() error {
+	if s.CheckedInAt.IsZero() {
+		return &ValidationError{Field: "checkedInAt", Message: "is required"}
+	}
+	if s.CheckedOutAt != nil && s.CheckedOutAt.Before(s.CheckedInAt) {
+		return &ValidationError{Field: "checkedOutAt", Message: "must not be before checkedInAt"}
+	}
+	return nil
+}
